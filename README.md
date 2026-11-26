@@ -115,6 +115,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/akaagiao1/sbox-reality/main/
 
 # 用已有扫描结果，跳过扫描
 bash <(curl -fsSL https://raw.githubusercontent.com/akaagiao1/sbox-reality/main/auto-reality.sh) --csv file.csv
+
+# 通过 -- 透传额外参数给 install.sh（例如启用 WARP 分流）
+bash <(curl -fsSL https://raw.githubusercontent.com/akaagiao1/sbox-reality/main/auto-reality.sh) -- --warp-rules youtube,openai
 ```
 
 扫描脚本来自 `xray-reality-onekey` 仓库的固定版本（扫描器/检测器是 glibc 链接的，Alpine 上跑要装 `gcompat`，缺 `python3` 也会自动装，都在扫描脚本里处理）。重复运行会按 install.sh 的增量规则刷新两个 Reality 入站（密码、UUID、密钥会重新生成，旧客户端配置作废），其他已装协议不受影响。
@@ -452,9 +455,9 @@ bash reality.sh --mode vless
 - 下载 sing-box 官方发布文件并验证 GitHub 提供的 SHA-256
 - 菜单选择安装、重装或卸载
 - 安装和恢复使用文件快照事务，服务启动失败时自动回滚配置、证书、端口跳跃文件和客户端输出
-- 可单独卸载 AnyTLS、VLESS、HY2，或完整卸载
+- 可单独卸载 AnyTLS、VLESS、HY2、Snell v5/v6、Shadowsocks 2022、Direct，或完整卸载
 - 默认随机选择当前未被占用的高端口
-- 支持手动指定 AnyTLS / VLESS / Hysteria2 监听端口
+- 支持手动指定各协议监听端口
 - 支持自定义随机端口范围
 - 自动生成 REALITY 私钥和公钥
 - 自动生成 AnyTLS 密码
@@ -490,7 +493,7 @@ bash reality.sh --mode vless
 | `--config` | 选择 `merge` 增量合并、`keep` 沿用当前配置、`restore` 恢复最近备份或 `new` 生成新配置 | `merge` |
 | `--uninstall` | 卸载范围：`anytls`、`vless`、`hy2`、`snell5`、`snell6`、`ss2022`、`direct` 或 `all` | 卸载子菜单 |
 | `--purge` | 卸载全部配置时同时删除 sing-box 软件包 | 关闭 |
-| `-y`, `--yes` | 跳过卸载确认，适合非交互执行 | 关闭 |
+| `-y`, `--yes` | 跳过交互提示和卸载确认，直接使用默认参数执行 | 关闭 |
 | `--warp-rules` | MetaCubeX geosite 规则名，可一次指定多个，如 `youtube,netflix` | 关闭 |
 | `--warp-off` | 关闭 WARP 分流并保留注册凭据 | 关闭 |
 | `--warp-reset` | 重新注册 WARP 凭据，未指定规则时沿用当前列表 | 关闭 |
@@ -501,6 +504,13 @@ bash reality.sh --mode vless
 | `--vless-domain` | VLESS REALITY 握手域名 | `www.apple.com` |
 | `--vless-port` | VLESS TCP 监听端口 | `auto` |
 | `--hy2-port` | Hysteria2 UDP 实际监听端口；同时安装时推荐使用 | `auto` |
+| `--snell5-port`, `--snell6-port` | Snell v5 / v6 TCP 监听端口 | `auto` |
+| `--snell5-obfs` | Snell v5 HTTP 混淆：`none` 或 `http` | `none` |
+| `--snell6-mode` | Snell v6 流量模式：`default`、`unshaped` 或 `unsafe-raw` | `default` |
+| `--ss2022-port` | Shadowsocks 2022 TCP/UDP 监听端口 | `auto` |
+| `--ss2022-method` | Shadowsocks 2022 加密方法：`2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305` | `2022-blake3-aes-128-gcm` |
+| `--direct-port` | Direct 固定目标中转 TCP/UDP 监听端口 | `auto` |
+| `--direct-address`, `--direct-target-port` | Direct 中转目标地址与目标端口 | 必填 |
 | `-h`, `--help` | 查看帮助 | - |
 
 环境变量：
@@ -511,11 +521,16 @@ bash reality.sh --mode vless
 | `HIGH_PORT_MAX` | 随机端口最大值 | `65535` |
 | `INSTALL_MODE` | 安装模式；协议可用逗号自由多选，如 `1,2,3` | 交互菜单 |
 | `SERVER_HOST` | 写入客户端的公网 IP 或域名，等价于 `--server-host` | 自动检测 |
-| `PORT` | 兼容旧脚本的监听端口；会按当前模式分配给对应协议 | 空 |
+| `WARP_RULES` | MetaCubeX geosite 规则名，等价于 `--warp-rules` | 空 |
+| `PORT` | 兼容旧脚本的监听端口；会按当前模式分配给未单独指定端口的协议 | 空 |
 | `ANYTLS_PORT` | AnyTLS TCP 监听端口 | `auto` |
 | `VLESS_DOMAIN` | VLESS REALITY 握手域名 | `www.apple.com` |
 | `VLESS_PORT` | VLESS TCP 监听端口 | `auto` |
 | `HY2_PORT` | Hysteria2 UDP 实际监听端口 | `auto` |
+| `SNELL5_PORT`, `SNELL6_PORT` | Snell v5 / v6 TCP 监听端口 | `auto` |
+| `SNELL5_OBFS_MODE`, `SNELL6_MODE` | Snell v5 混淆与 v6 流量模式 | `none` / `default` |
+| `SS2022_PORT`, `SS2022_METHOD` | Shadowsocks 2022 监听端口与加密方法 | `auto` / `2022-blake3-aes-128-gcm` |
+| `DIRECT_PORT`, `DIRECT_TARGET_ADDRESS`, `DIRECT_TARGET_PORT` | Direct 中转监听端口及目标地址端口 | `auto` / 空 |
 
 示例：
 
@@ -622,16 +637,14 @@ cat /root/sing-box/hysteria2-url.txt
   "outbounds": [
     {
       "type": "anytls",
-      "tag": "proxy",
       "server": "你的VPS_IP",
-      "server_port": "脚本最终输出的端口",
+      "server_port": 23456,
       "password": "自动生成",
       "tls": {
         "enabled": true,
         "server_name": "www.apple.com",
         "utls": {
-          "enabled": true,
-          "fingerprint": "chrome"
+          "enabled": true
         },
         "reality": {
           "enabled": true,
@@ -663,7 +676,7 @@ rc-service sing-box status
 ```bash
 journalctl -u sing-box -f
 # Alpine
-tail -f /var/log/messages
+tail -f /var/log/sing-box/sing-box.log
 ```
 
 重启：
@@ -777,7 +790,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/akaagiao1/sbox-reality/main/
 
 ```bash
 bash tests/test-warp-routing.sh all
-shellcheck -S warning install.sh reality.sh install-*.sh tests/test-warp-routing.sh
+shellcheck -S warning install.sh auto-reality.sh reality.sh install-*.sh tests/test-warp-routing.sh
 ```
 
 设置 `SING_BOX_TEST_BIN=/path/to/sing-box` 后，测试还会执行当前 Alpha 二进制的配置 schema 和规则集启动验证。GitHub Actions 会自动下载最新 Alpha 并运行这些检查。

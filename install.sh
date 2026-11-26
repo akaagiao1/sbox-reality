@@ -2,6 +2,7 @@
 set -euo pipefail
 
 INSTALL_MODE="${INSTALL_MODE:-}"
+MODE_FROM_CLI=0
 SHARED_PORT="${PORT:-}"
 ACTION="install"
 ACTION_RESTORE_EXPLICIT=0
@@ -21,9 +22,6 @@ WARP_INSTALL_ACTIVE=0
 WARP_INSTALL_RULES_JSON="[]"
 WARP_STAGED_CREDENTIALS=""
 WARP_INSTALL_STAGE_DIR=""
-WARP_INSTALL_SNAPSHOT_DIR=""
-WARP_INSTALL_CONFIG_EXISTED=0
-WARP_INSTALL_CREDENTIALS_EXISTED=0
 INSTALL_TRANSACTION_ACTIVE=0
 INSTALL_TRANSACTION_DIR=""
 INSTALL_SERVICE_WAS_ACTIVE=0
@@ -31,6 +29,7 @@ INSTALL_SERVICE_WAS_ENABLED=0
 
 [[ -n "${HY2_PORT_HOPPING+x}" ]] && HY2_PORT_HOPPING_EXPLICIT=1
 [[ -n "${HOP_PORTS+x}" ]] && HOP_PORTS_EXPLICIT=1
+[[ -n "${WARP_RULES:-}" ]] && WARP_RULES_EXPLICIT=1
 
 REALITY_DOMAIN="${REALITY_DOMAIN:-${DOMAIN:-www.apple.com}}"
 ANYTLS_PORT="${ANYTLS_PORT:-auto}"
@@ -140,6 +139,9 @@ DEFAULT_CERT_PATH="/etc/sing-box/hysteria2.crt"
 DEFAULT_KEY_PATH="/etc/sing-box/hysteria2.key"
 CERT_PATH="${CERT_PATH:-$DEFAULT_CERT_PATH}"
 KEY_PATH="${KEY_PATH:-$DEFAULT_KEY_PATH}"
+if [[ "${SBOX_REALITY_TEST_MODE:-0}" == "1" ]]; then
+  PORT_ENV="${PORT_ENV_OVERRIDE:-$PORT_ENV}"
+fi
 
 INSTALL_ANYTLS=0
 INSTALL_VLESS=0
@@ -193,7 +195,7 @@ detect_platform() {
   if [[ -f /etc/alpine-release ]] && command -v apk >/dev/null 2>&1; then
     PLATFORM="alpine"
     SERVICE_MANAGER="openrc"
-  elif command -v apt >/dev/null 2>&1; then
+  elif command -v apt-get >/dev/null 2>&1; then
     PLATFORM="debian"
     SERVICE_MANAGER="systemd"
   else
@@ -204,7 +206,13 @@ detect_platform() {
 
 resolve_sing_box_binary() {
   local candidate resolved=""
-  local -a candidates=("/usr/bin/sing-box" "/usr/local/bin/sing-box")
+  local -a candidates
+
+  if [[ "$PLATFORM" == "alpine" ]]; then
+    candidates=("/usr/local/bin/sing-box" "/usr/bin/sing-box")
+  else
+    candidates=("/usr/bin/sing-box" "/usr/local/bin/sing-box")
+  fi
 
   if command -v sing-box >/dev/null 2>&1; then
     candidates+=("$(command -v sing-box)")
@@ -323,7 +331,7 @@ service_is_enabled() {
   if [[ "$SERVICE_MANAGER" == "systemd" ]]; then
     systemctl is-enabled --quiet sing-box >/dev/null 2>&1
   else
-    rc-update show default 2>/dev/null | grep -q '^[[:space:]]*sing-box[[:space:]]'
+    rc-update show default 2>/dev/null | awk '$1 == "sing-box" { found = 1 } END { exit !found }'
   fi
 }
 
@@ -378,8 +386,8 @@ install_jq() {
   if [[ "$PLATFORM" == "alpine" ]]; then
     apk add --no-cache jq
   else
-    apt update
-    DEBIAN_FRONTEND=noninteractive apt install -y \
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
       -o Dpkg::Options::="--force-confdef" \
       -o Dpkg::Options::="--force-confold" \
       jq
@@ -390,7 +398,7 @@ purge_sing_box_package() {
   if [[ "$PLATFORM" == "alpine" ]]; then
     apk del sing-box >/dev/null 2>&1 || true
   else
-    apt purge -y sing-box >/dev/null 2>&1 || true
+    apt-get purge -y sing-box >/dev/null 2>&1 || true
   fi
 }
 
@@ -403,6 +411,7 @@ cleanup_all_sing_box_configs() {
     /usr/local/etc/sing-box \
     /var/lib/sing-box \
     /var/log/sing-box \
+    /run/sing-box \
     "$OUTPUT_DIR"
   rm -f "$BBR_SYSCTL_CONF"
 }
@@ -474,7 +483,7 @@ usage() {
 卸载选项：
       --uninstall      卸载范围：anytls、vless、hy2、snell5、snell6、ss2022、direct 或 all
       --purge          同时移除 sing-box 软件包（仅适用于 --uninstall all）
-  -y, --yes            跳过卸载确认
+  -y, --yes            跳过交互提示和卸载确认，直接使用默认参数执行
 
 AnyTLS + REALITY 选项：
   -d, --domain        REALITY 握手域名，默认：www.apple.com
@@ -529,7 +538,7 @@ WARP 分流选项：
 
 环境变量：
   INSTALL_MODE, CONFIG_POLICY, UNINSTALL_SCOPE, PORT,
-  SERVER_HOST,
+  SERVER_HOST, WARP_RULES,
   REALITY_DOMAIN, DOMAIN, ANYTLS_PORT,
   VLESS_DOMAIN, VLESS_PORT, SNELL5_PORT, SNELL6_PORT, SS2022_PORT, SS2022_METHOD,
   DIRECT_PORT, DIRECT_TARGET_ADDRESS, DIRECT_TARGET_PORT,
@@ -544,7 +553,10 @@ USAGE
 
 append_install_mode() {
   local mode="$1"
-  if [[ -z "$INSTALL_MODE" ]]; then
+  if (( ! MODE_FROM_CLI )); then
+    INSTALL_MODE="$mode"
+    MODE_FROM_CLI=1
+  elif [[ -z "$INSTALL_MODE" ]]; then
     INSTALL_MODE="$mode"
   else
     INSTALL_MODE="${INSTALL_MODE},${mode}"
@@ -553,7 +565,7 @@ append_install_mode() {
 
 warp_normalize_rules() {
   local raw token normalized json="" separator=""
-  local -a items normalized_items=()
+  local -a items=() normalized_items=()
   local existing duplicate
 
   raw="$1"
@@ -565,26 +577,30 @@ warp_normalize_rules() {
   raw="${raw// /,}"
 
   IFS=',' read -r -a items <<< "$raw"
-  for token in "${items[@]}"; do
-    token="${token#"${token%%[![:space:]]*}"}"
-    token="${token%"${token##*[![:space:]]}"}"
-    [[ -n "$token" ]] || continue
+  if (( ${#items[@]} > 0 )); then
+    for token in "${items[@]}"; do
+      token="${token#"${token%%[![:space:]]*}"}"
+      token="${token%"${token##*[![:space:]]}"}"
+      [[ -n "$token" ]] || continue
 
-    normalized="$(printf '%s' "$token" | tr '[:upper:]' '[:lower:]')"
-    if [[ ! "$normalized" =~ ^[a-z0-9_-]+$ ]]; then
-      echo "错误：无效的 WARP 规则名：$token" >&2
-      return 1
-    fi
-
-    duplicate=0
-    for existing in "${normalized_items[@]}"; do
-      if [[ "$existing" == "$normalized" ]]; then
-        duplicate=1
-        break
+      normalized="$(printf '%s' "$token" | tr '[:upper:]' '[:lower:]')"
+      if [[ ! "$normalized" =~ ^[a-z0-9_-]+$ ]]; then
+        echo "错误：无效的 WARP 规则名：$token" >&2
+        return 1
       fi
+
+      duplicate=0
+      if (( ${#normalized_items[@]} > 0 )); then
+        for existing in "${normalized_items[@]}"; do
+          if [[ "$existing" == "$normalized" ]]; then
+            duplicate=1
+            break
+          fi
+        done
+      fi
+      (( duplicate )) || normalized_items+=("$normalized")
     done
-    (( duplicate )) || normalized_items+=("$normalized")
-  done
+  fi
 
   if (( ${#normalized_items[@]} == 0 )); then
     echo "错误：WARP 规则列表不能为空" >&2
@@ -1395,66 +1411,27 @@ warp_prepare_install_state() {
   fi
   WARP_INSTALL_RULES_JSON="$rules_json"
   WARP_INSTALL_ACTIVE=1
-}
-
-warp_begin_install_transaction() {
-  local snapshot_dir
-
-  (( WARP_INSTALL_ACTIVE )) || return 0
-
-  WARP_INSTALL_CONFIG_EXISTED=0
-  WARP_INSTALL_CREDENTIALS_EXISTED=0
-  if ! snapshot_dir="$(mktemp -d "$(dirname "$SERVER_CONF")/.sbox-warp-install-snapshot.XXXXXX")"; then
-    echo "错误：无法创建安装事务快照目录" >&2
-    return 1
+  if (( ! INSTALL_TRANSACTION_ACTIVE )); then
+    trap 'install_transaction_on_exit' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
   fi
-  WARP_INSTALL_SNAPSHOT_DIR="$snapshot_dir"
-  if [[ -e "$SERVER_CONF" ]]; then
-    WARP_INSTALL_CONFIG_EXISTED=1
-    if ! cp -p "$SERVER_CONF" "$WARP_INSTALL_SNAPSHOT_DIR/config.json"; then
-      echo "错误：无法快照安装前的 sing-box 配置" >&2
-      rm -rf "$WARP_INSTALL_SNAPSHOT_DIR"
-      WARP_INSTALL_SNAPSHOT_DIR=""
-      return 1
-    fi
-  fi
-  if [[ -e "$WARP_CREDENTIALS_FILE" ]]; then
-    WARP_INSTALL_CREDENTIALS_EXISTED=1
-    if ! cp -p "$WARP_CREDENTIALS_FILE" "$WARP_INSTALL_SNAPSHOT_DIR/credentials.json"; then
-      echo "错误：无法快照安装前的 WARP 凭据" >&2
-      rm -rf "$WARP_INSTALL_SNAPSHOT_DIR"
-      WARP_INSTALL_SNAPSHOT_DIR=""
-      return 1
-    fi
-  fi
-}
-
-warp_rollback_install_transaction() {
-  (( WARP_INSTALL_ACTIVE )) || return 0
-  [[ -n "$WARP_INSTALL_SNAPSHOT_DIR" && -d "$WARP_INSTALL_SNAPSHOT_DIR" ]] || return 0
-
-  if ! warp_restore_snapshot_pair "$WARP_INSTALL_SNAPSHOT_DIR" \
-    "$WARP_INSTALL_CONFIG_EXISTED" "$WARP_INSTALL_CREDENTIALS_EXISTED"; then
-    echo "错误：安装回滚不完整，恢复快照保留在 $WARP_INSTALL_SNAPSHOT_DIR" >&2
-    return 1
-  fi
-  if ! rm -rf "$WARP_INSTALL_SNAPSHOT_DIR" "$WARP_INSTALL_STAGE_DIR"; then
-    echo "错误：无法清理已完成的安装事务文件" >&2
-    return 1
-  fi
-  WARP_INSTALL_SNAPSHOT_DIR=""
-  WARP_INSTALL_STAGE_DIR=""
 }
 
 warp_finalize_install_transaction() {
   (( WARP_INSTALL_ACTIVE )) || return 0
-  if ! rm -rf "$WARP_INSTALL_SNAPSHOT_DIR" "$WARP_INSTALL_STAGE_DIR"; then
-    echo "错误：无法清理 WARP 安装事务文件" >&2
-    return 1
+  if [[ -n "$WARP_INSTALL_STAGE_DIR" ]]; then
+    if ! rm -rf -- "$WARP_INSTALL_STAGE_DIR"; then
+      echo "错误：无法清理 WARP 安装暂存目录" >&2
+      return 1
+    fi
   fi
-  WARP_INSTALL_SNAPSHOT_DIR=""
   WARP_INSTALL_STAGE_DIR=""
   WARP_STAGED_CREDENTIALS=""
+  WARP_INSTALL_ACTIVE=0
+  if (( ! INSTALL_TRANSACTION_ACTIVE )); then
+    trap - EXIT INT TERM
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -1476,7 +1453,7 @@ while [[ $# -gt 0 ]]; do
 
   case "$1" in
     -m|--mode|--install)
-      INSTALL_MODE="${2:-}"
+      append_install_mode "${2:-}"
       shift 2
       ;;
     1|anytls|reality)
@@ -1851,6 +1828,7 @@ choose_protocol_port() {
   local transport="$3"
   local current_value choice custom_port
 
+  (( ASSUME_YES )) && return 0
   [[ -t 0 ]] || return 0
   current_value="${!variable_name}"
   if [[ -n "$current_value" && "$current_value" != "auto" && "$current_value" != "random" ]]; then
@@ -1897,6 +1875,7 @@ choose_hy2_port_hopping() {
   local choice range_choice start_port end_port
 
   (( INSTALL_HY2 )) || return 0
+  (( ASSUME_YES )) && return 0
   [[ -t 0 ]] || return 0
 
   if (( ! HY2_PORT_HOPPING_EXPLICIT )); then
@@ -1931,7 +1910,7 @@ choose_hy2_port_hopping() {
       while true; do
         read -rp "请输入跳跃起始端口 [1-65535]：" start_port
         read -rp "请输入跳跃结束端口 [1-65535]：" end_port
-        if validate_port "$start_port" && validate_port "$end_port" && (( start_port <= end_port )); then
+        if validate_port "$start_port" && validate_port "$end_port" && (( 10#$start_port <= 10#$end_port )); then
           HOP_PORTS="${start_port}-${end_port}"
           break
         fi
@@ -1957,15 +1936,15 @@ choose_install_ports() {
   (( INSTALL_SNELL5 )) && choose_protocol_port "Snell v5" "SNELL5_PORT" "tcp"
   (( INSTALL_SNELL6 )) && choose_protocol_port "Snell v6" "SNELL6_PORT" "tcp"
   (( INSTALL_SS2022 )) && choose_protocol_port "Shadowsocks 2022" "SS2022_PORT" "both"
-  (( INSTALL_DIRECT )) && choose_protocol_port "Direct 固定目标中转" "DIRECT_PORT" "udp"
+  (( INSTALL_DIRECT )) && choose_protocol_port "Direct 固定目标中转" "DIRECT_PORT" "both"
 
-  if (( INSTALL_DIRECT )) && [[ -t 0 ]]; then
+  if (( INSTALL_DIRECT && ! ASSUME_YES )) && [[ -t 0 ]]; then
     local input
     echo
-    while [[ -z "$DIRECT_TARGET_ADDRESS" || ! "$DIRECT_TARGET_ADDRESS" =~ ^[A-Za-z0-9._:-]+$ ]]; do
+    while [[ -z "$DIRECT_TARGET_ADDRESS" ]] || ! validate_server_host "$DIRECT_TARGET_ADDRESS"; do
       read -rp "请输入中转目标地址：" input
-      DIRECT_TARGET_ADDRESS="$input"
-      [[ -n "$DIRECT_TARGET_ADDRESS" && "$DIRECT_TARGET_ADDRESS" =~ ^[A-Za-z0-9._:-]+$ ]] \
+      DIRECT_TARGET_ADDRESS="$(strip_host "$input")"
+      validate_server_host "$DIRECT_TARGET_ADDRESS" \
         || echo "错误：请输入有效的 IP 地址或域名"
     done
     while ! validate_port "$DIRECT_TARGET_PORT"; do
@@ -2000,6 +1979,7 @@ choose_uninstall_scope() {
     fi
   fi
 
+  UNINSTALL_SCOPE="$(printf '%s' "$UNINSTALL_SCOPE" | tr '[:upper:]' '[:lower:]')"
   case "$UNINSTALL_SCOPE" in
     1|anytls|reality)
       UNINSTALL_SCOPE="anytls"
@@ -2037,36 +2017,40 @@ choose_uninstall_scope() {
   fi
 }
 
+is_auto_port_spec() {
+  [[ -z "$1" || "$1" == "auto" || "$1" == "random" ]]
+}
+
 apply_shared_port() {
   [[ -n "$SHARED_PORT" ]] || return 0
 
-  if (( INSTALL_ANYTLS )); then
+  if (( INSTALL_ANYTLS )) && is_auto_port_spec "$ANYTLS_PORT"; then
     ANYTLS_PORT="$SHARED_PORT"
   fi
-
-  if (( INSTALL_VLESS )); then
+  if (( INSTALL_VLESS )) && is_auto_port_spec "$VLESS_PORT"; then
     VLESS_PORT="$SHARED_PORT"
   fi
-
-  if (( INSTALL_HY2 )); then
+  if (( INSTALL_HY2 )) && is_auto_port_spec "$HY2_PORT"; then
     HY2_PORT="$SHARED_PORT"
   fi
-  if (( INSTALL_SNELL5 )); then
+  if (( INSTALL_SNELL5 )) && is_auto_port_spec "$SNELL5_PORT"; then
     SNELL5_PORT="$SHARED_PORT"
   fi
-  if (( INSTALL_SNELL6 )); then
+  if (( INSTALL_SNELL6 )) && is_auto_port_spec "$SNELL6_PORT"; then
     SNELL6_PORT="$SHARED_PORT"
   fi
-  if (( INSTALL_SS2022 )); then
+  if (( INSTALL_SS2022 )) && is_auto_port_spec "$SS2022_PORT"; then
     SS2022_PORT="$SHARED_PORT"
   fi
-  if (( INSTALL_DIRECT )); then
+  if (( INSTALL_DIRECT )) && is_auto_port_spec "$DIRECT_PORT"; then
     DIRECT_PORT="$SHARED_PORT"
   fi
 }
 
 strip_host() {
   local host="$1"
+  host="${host#"${host%%[![:space:]]*}"}"
+  host="${host%"${host##*[![:space:]]}"}"
   host="${host#https://}"
   host="${host#http://}"
   host="${host%%/*}"
@@ -2075,12 +2059,12 @@ strip_host() {
 
 validate_port() {
   local port="$1"
-  [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 ))
+  [[ "$port" =~ ^[1-9][0-9]*$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
 }
 
 validate_positive_number() {
   local value="$1"
-  [[ "$value" =~ ^[0-9]+$ ]] && (( value > 0 ))
+  [[ "$value" =~ ^[1-9][0-9]*$ ]]
 }
 
 validate_proxy_name() {
@@ -2115,11 +2099,17 @@ validate_ipv4() {
 
 validate_ipv6() {
   local address="$1"
-  local compressed=0 group
-  local -a groups
+  local compressed=0 non_empty_groups=0 group
+  local -a groups=()
 
   [[ "$address" == *:* && "$address" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
   [[ "$address" != *":::"* ]] || return 1
+  if [[ "$address" == :* && "$address" != ::* ]]; then
+    return 1
+  fi
+  if [[ "$address" == *: && "$address" != *:: ]]; then
+    return 1
+  fi
   [[ "$address" == *::* ]] && compressed=1
   if (( compressed )); then
     [[ "$address" != *"::"*"::"* ]] || return 1
@@ -2130,13 +2120,17 @@ validate_ipv6() {
   if [[ -n "$address" ]]; then
     IFS=':' read -r -a groups <<< "$address"
     for group in "${groups[@]}"; do
-      [[ -z "$group" && "$compressed" == "1" ]] && continue
+      if [[ -z "$group" ]]; then
+        (( compressed )) || return 1
+        continue
+      fi
       [[ "$group" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+      non_empty_groups=$(( non_empty_groups + 1 ))
     done
     if (( compressed )); then
-      (( ${#groups[@]} < 8 )) || return 1
+      (( non_empty_groups < 8 )) || return 1
     else
-      (( ${#groups[@]} == 8 )) || return 1
+      (( non_empty_groups == 8 )) || return 1
     fi
   elif (( ! compressed )); then
     return 1
@@ -2161,31 +2155,31 @@ url_host() {
 
 is_tcp_port_in_use() {
   local port="$1"
-  ss -H -lntp 2>/dev/null | awk -v p="$port" '$4 ~ ":" p "$" {print}' | grep -q .
+  ss -H -lntp 2>/dev/null | awk -v p="$port" '$4 ~ ":" p "$" { found = 1 } END { exit !found }'
 }
 
 is_udp_port_in_use() {
   local port="$1"
-  ss -H -lunp 2>/dev/null | awk -v p="$port" '$4 ~ ":" p "$" {print}' | grep -q .
+  ss -H -lunp 2>/dev/null | awk -v p="$port" '$4 ~ ":" p "$" { found = 1 } END { exit !found }'
 }
 
 is_tcp_port_in_use_by_other() {
   local port="$1"
-  ss -H -lntp 2>/dev/null | awk -v p="$port" '$4 ~ ":" p "$" {print}' | grep -v "sing-box" | grep -q .
+  ss -H -lntp 2>/dev/null | awk -v p="$port" '$4 ~ ":" p "$" && $0 !~ /"sing-box"/ { found = 1 } END { exit !found }'
 }
 
 is_udp_port_in_use_by_other() {
   local port="$1"
-  ss -H -lunp 2>/dev/null | awk -v p="$port" '$4 ~ ":" p "$" {print}' | grep -v "sing-box" | grep -q .
+  ss -H -lunp 2>/dev/null | awk -v p="$port" '$4 ~ ":" p "$" && $0 !~ /"sing-box"/ { found = 1 } END { exit !found }'
 }
 
 random_number() {
-  od -An -N4 -tu4 /dev/urandom | tr -d ' '
+  od -An -N4 -tu4 /dev/urandom | tr -dc '0-9'
 }
 
 pick_random_free_high_tcp_port() {
-  local candidate
-  local range=$(( HIGH_PORT_MAX - HIGH_PORT_MIN + 1 ))
+  local candidate range
+  range=$(( HIGH_PORT_MAX - HIGH_PORT_MIN + 1 ))
 
   if (( HIGH_PORT_MIN < 1024 || HIGH_PORT_MIN > HIGH_PORT_MAX || HIGH_PORT_MAX > 65535 )); then
     echo "错误：无效的高端口范围：${HIGH_PORT_MIN}-${HIGH_PORT_MAX}" >&2
@@ -2205,8 +2199,8 @@ pick_random_free_high_tcp_port() {
 }
 
 pick_random_free_high_udp_port() {
-  local candidate
-  local range=$(( HIGH_PORT_MAX - HIGH_PORT_MIN + 1 ))
+  local candidate range
+  range=$(( HIGH_PORT_MAX - HIGH_PORT_MIN + 1 ))
 
   if (( HIGH_PORT_MIN < 1024 || HIGH_PORT_MIN > HIGH_PORT_MAX || HIGH_PORT_MAX > 65535 )); then
     echo "错误：无效的高端口范围：${HIGH_PORT_MIN}-${HIGH_PORT_MAX}" >&2
@@ -2226,8 +2220,8 @@ pick_random_free_high_udp_port() {
 }
 
 pick_random_free_high_direct_port() {
-  local candidate
-  local range=$(( HIGH_PORT_MAX - HIGH_PORT_MIN + 1 ))
+  local candidate range
+  range=$(( HIGH_PORT_MAX - HIGH_PORT_MIN + 1 ))
 
   if (( HIGH_PORT_MIN < 1024 || HIGH_PORT_MIN > HIGH_PORT_MAX || HIGH_PORT_MAX > 65535 )); then
     echo "错误：无效的高端口范围：${HIGH_PORT_MIN}-${HIGH_PORT_MAX}" >&2
@@ -2272,9 +2266,12 @@ normalize_hop_ports() {
     if [[ "$spec" =~ ^([0-9]+)-([0-9]+)$ ]]; then
       start="${BASH_REMATCH[1]}"
       end="${BASH_REMATCH[2]}"
-      if ! validate_port "$start" || ! validate_port "$end" || (( start > end )); then
+      if ! validate_port "$start" || ! validate_port "$end" || (( 10#$start > 10#$end )); then
         echo "错误：无效的端口范围：$spec"
         exit 1
+      fi
+      if (( 10#$start == 10#$end )); then
+        spec="$start"
       fi
       [[ -z "$first" ]] && first="$start"
     elif validate_port "$spec"; then
@@ -2491,14 +2488,8 @@ build_snell_share_urls() {
   fi
 }
 
-base64url_nopad() {
-  printf '%s' "$1" | openssl base64 -A | tr '+/' '-_' | tr -d '='
-}
-
 build_ss2022_share_url() {
-  local userinfo
-  userinfo="$(base64url_nopad "${SS2022_METHOD}:${SS2022_PASSWORD}")"
-  SS2022_SHARE_URL="ss://${userinfo}@${SERVER_URL_HOST}:${SS2022_PORT}#SS2022"
+  SS2022_SHARE_URL="ss://${SS2022_METHOD}:$(url_encode "$SS2022_PASSWORD")@${SERVER_URL_HOST}:${SS2022_PORT}#SS2022"
 }
 
 prepare_certificate() {
@@ -2532,7 +2523,7 @@ prepare_certificate() {
 }
 
 write_port_hopping_helper() {
-  mkdir -p /etc/sing-box "$(dirname "$PORT_HELPER")"
+  mkdir -p "$(dirname "$PORT_ENV")" "$(dirname "$PORT_HELPER")"
 
   cat > "$PORT_ENV" << ENV
 HOP_PORTS="${NORMALIZED_HOP_PORTS}"
@@ -2597,23 +2588,34 @@ clean_iptables() {
 }
 
 apply_iptables() {
-  local spec ipt_spec
+  local spec ipt_spec v4_ok=0 v6_ok=0 v4_failed=0
 
   command -v iptables >/dev/null 2>&1 || return 1
 
   for spec in "${PORT_SPECS[@]}"; do
     ipt_spec="$(iptables_port_spec "$spec")"
 
-    if ! iptables -t nat -C PREROUTING -p udp --dport "$ipt_spec" -j REDIRECT --to-ports "$LISTEN_PORT" >/dev/null 2>&1; then
-      iptables -t nat -A PREROUTING -p udp --dport "$ipt_spec" -j REDIRECT --to-ports "$LISTEN_PORT"
+    if iptables -t nat -C PREROUTING -p udp --dport "$ipt_spec" -j REDIRECT --to-ports "$LISTEN_PORT" >/dev/null 2>&1 \
+      || iptables -t nat -A PREROUTING -p udp --dport "$ipt_spec" -j REDIRECT --to-ports "$LISTEN_PORT"; then
+      v4_ok=1
+    else
+      v4_failed=1
     fi
 
     if command -v ip6tables >/dev/null 2>&1; then
-      if ! ip6tables -t nat -C PREROUTING -p udp --dport "$ipt_spec" -j REDIRECT --to-ports "$LISTEN_PORT" >/dev/null 2>&1; then
-        ip6tables -t nat -A PREROUTING -p udp --dport "$ipt_spec" -j REDIRECT --to-ports "$LISTEN_PORT"
+      if ip6tables -t nat -C PREROUTING -p udp --dport "$ipt_spec" -j REDIRECT --to-ports "$LISTEN_PORT" >/dev/null 2>&1 \
+        || ip6tables -t nat -A PREROUTING -p udp --dport "$ipt_spec" -j REDIRECT --to-ports "$LISTEN_PORT" >/dev/null 2>&1; then
+        v6_ok=1
       fi
     fi
   done
+
+  if (( (v4_failed && ! v6_ok) || (! v4_ok && ! v6_ok) )); then
+    return 1
+  fi
+  if (( v4_ok && ! v6_ok )) && command -v ip6tables >/dev/null 2>&1; then
+    echo "警告：ip6tables nat 不可用，已仅应用 IPv4 端口跳跃规则" >&2
+  fi
 }
 
 case "${1:-}" in
@@ -2721,6 +2723,7 @@ begin_install_transaction() {
   service_is_active && INSTALL_SERVICE_WAS_ACTIVE=1
   service_is_enabled && INSTALL_SERVICE_WAS_ENABLED=1
 
+  printf '%s' "${#paths[@]}" > "$snapshot_dir/count" || return 1
   for index in "${!paths[@]}"; do
     path="${paths[$index]}"
     printf '%s' "$path" > "$snapshot_dir/path.$index" || return 1
@@ -2774,13 +2777,17 @@ restore_install_transaction_entry() {
 }
 
 rollback_install_transaction() {
-  local index
+  local index count=9
 
   (( INSTALL_TRANSACTION_ACTIVE )) || return 0
   [[ -n "$INSTALL_TRANSACTION_DIR" && -d "$INSTALL_TRANSACTION_DIR" ]] || return 1
   trap - EXIT INT TERM
 
-  for index in {0..8}; do
+  if [[ -f "$INSTALL_TRANSACTION_DIR/count" ]]; then
+    count="$(cat "$INSTALL_TRANSACTION_DIR/count")"
+  fi
+
+  for (( index = 0; index < count; index++ )); do
     if ! restore_install_transaction_entry "$INSTALL_TRANSACTION_DIR" "$index"; then
       echo "错误：安装回滚不完整，恢复快照保留在 $INSTALL_TRANSACTION_DIR" >&2
       return 1
@@ -2818,6 +2825,8 @@ install_transaction_on_exit() {
     if (( WARP_INSTALL_ACTIVE )); then
       warp_finalize_install_transaction || true
     fi
+  elif (( WARP_INSTALL_ACTIVE )); then
+    warp_finalize_install_transaction || true
   fi
   exit "$status"
 }
@@ -2861,11 +2870,15 @@ backup_existing_files() {
     "$OPENRC_PORT_SERVICE"
     "$DEFAULT_CERT_PATH"
     "$DEFAULT_KEY_PATH"
-    "/etc/sing-box"
-    "/usr/local/etc/sing-box"
-    "/opt/sing-box"
     "$OUTPUT_DIR"
   )
+  if [[ "${SBOX_REALITY_TEST_MODE:-0}" != "1" ]]; then
+    sources+=(
+      "/etc/sing-box"
+      "/usr/local/etc/sing-box"
+      "/opt/sing-box"
+    )
+  fi
 
   backup_dir="${BACKUP_ROOT}/${reason}-$(date +%Y%m%d-%H%M%S)-$$"
   if ! mkdir -p "$backup_dir" || ! chmod 700 "$BACKUP_ROOT" "$backup_dir"; then
@@ -2894,6 +2907,13 @@ backup_existing_files() {
         rm -rf "$backup_dir"
         return 1
       fi
+      rm -rf -- \
+        "$backup_dir/$directory_name"/.sbox-warp-stage.* \
+        "$backup_dir/$directory_name"/.sbox-warp-snapshot.* \
+        "$backup_dir/$directory_name"/.sbox-warp-install.* \
+        "$backup_dir/$directory_name"/.sbox-install-tx.* \
+        "$backup_dir/$directory_name"/.sbox-config.* \
+        "$backup_dir/$directory_name"/.sbox-warp-config.*
       copied=$(( copied + 1 ))
     fi
   done
@@ -2957,6 +2977,7 @@ find_latest_backup() {
 }
 
 choose_config_policy() {
+  CONFIG_POLICY="$(printf '%s' "$CONFIG_POLICY" | tr '[:upper:]' '[:lower:]')"
   case "$CONFIG_POLICY" in
     ask|""|merge|keep|restore|new)
       ;;
@@ -3123,6 +3144,10 @@ restore_latest_backup() {
     restore_file_from_backup "$LATEST_BACKUP_DIR" "$destination"
   done
 
+  [[ -f "$SERVER_CONF" ]] && chmod 600 "$SERVER_CONF"
+  [[ -f "$WARP_CREDENTIALS_FILE" ]] && chmod 600 "$WARP_CREDENTIALS_FILE"
+  [[ -f "$DEFAULT_KEY_PATH" ]] && chmod 600 "$DEFAULT_KEY_PATH"
+
   if [[ -f "$PORT_HELPER" ]]; then
     chmod +x "$PORT_HELPER"
   fi
@@ -3231,13 +3256,17 @@ remove_snell_files() {
     rm -f "$SNELL6_INFO" "$SNELL6_CLIENT_OUT" "$SNELL6_URL_FILE" "$SNELL6_SURGE_CONF"
   fi
   if [[ -f "$SNELL5_INFO" ]]; then
-    lines="$(sed -n '/^SnellV5=snell,/p' "$SNELL5_INFO" | head -n 1)"
-    members="SnellV5,"
+    lines="$(awk '!found && /^SnellV5=snell,/ { print; found = 1 }' "$SNELL5_INFO")"
+    [[ -n "$lines" ]] && members="SnellV5,"
   fi
   if [[ -f "$SNELL6_INFO" ]]; then
-    [[ -n "$lines" ]] && lines="${lines}"$'\n'
-    lines="${lines}$(sed -n '/^SnellV6=snell,/p' "$SNELL6_INFO" | head -n 1)"
-    members="${members}SnellV6,"
+    local snell6_line
+    snell6_line="$(awk '!found && /^SnellV6=snell,/ { print; found = 1 }' "$SNELL6_INFO")"
+    if [[ -n "$snell6_line" ]]; then
+      [[ -n "$lines" ]] && lines="${lines}"$'\n'
+      lines="${lines}${snell6_line}"
+      members="${members}SnellV6,"
+    fi
   fi
   if [[ -n "$lines" ]]; then
     printf '[Proxy]\n%s\n\n[Proxy Group]\nSnell=select,%sDIRECT\n' "$lines" "$members" > "$SNELL_SURGE_CONF"
@@ -3302,6 +3331,15 @@ uninstall_selected() {
 
   confirm_uninstall
 
+  if [[ -s "$SERVER_CONF" ]] && ! command -v jq >/dev/null 2>&1; then
+    echo "正在安装 jq，以安全编辑 JSON 配置……"
+    install_jq
+  fi
+  if [[ "$UNINSTALL_SCOPE" != "all" && -s "$SERVER_CONF" ]] && ! jq -e . "$SERVER_CONF" >/dev/null 2>&1; then
+    echo "错误：$SERVER_CONF 不是有效的 JSON，服务端配置未作更改" >&2
+    exit 1
+  fi
+
   backup_existing_files "uninstall-${UNINSTALL_SCOPE}"
   if [[ -n "$LAST_BACKUP_DIR" ]]; then
     prune_backups_except "$LAST_BACKUP_DIR"
@@ -3309,20 +3347,12 @@ uninstall_selected() {
   fi
 
   if [[ -s "$SERVER_CONF" ]]; then
-    if ! command -v jq >/dev/null 2>&1; then
-      echo "正在安装 jq，以安全编辑 JSON 配置……"
-      install_jq
-    fi
-
     if [[ "$UNINSTALL_SCOPE" == "all" ]]; then
       if jq -e . "$SERVER_CONF" >/dev/null 2>&1; then
         matched="$(jq '(.inbounds // []) | length' "$SERVER_CONF")"
       fi
       service_disable
       rm -f "$SERVER_CONF"
-    elif ! jq -e . "$SERVER_CONF" >/dev/null; then
-      echo "错误：$SERVER_CONF 不是有效的 JSON，服务端配置未作更改"
-      exit 1
     else
       matched="$(jq --argjson remove_anytls "$remove_anytls" --argjson remove_vless "$remove_vless" --argjson remove_hy2 "$remove_hy2" --argjson remove_snell5 "$remove_snell5" --argjson remove_snell6 "$remove_snell6" --argjson remove_ss2022 "$remove_ss2022" --argjson remove_direct "$remove_direct" '
         [(.inbounds // [])[]
@@ -3340,7 +3370,7 @@ uninstall_selected() {
 
       if (( matched > 0 )); then
         temp_config="$(mktemp)"
-        jq --argjson remove_anytls "$remove_anytls" --argjson remove_vless "$remove_vless" --argjson remove_hy2 "$remove_hy2" --argjson remove_snell5 "$remove_snell5" --argjson remove_snell6 "$remove_snell6" --argjson remove_ss2022 "$remove_ss2022" --argjson remove_direct "$remove_direct" '
+        if ! jq --argjson remove_anytls "$remove_anytls" --argjson remove_vless "$remove_vless" --argjson remove_hy2 "$remove_hy2" --argjson remove_snell5 "$remove_snell5" --argjson remove_snell6 "$remove_snell6" --argjson remove_ss2022 "$remove_ss2022" --argjson remove_direct "$remove_direct" '
           .inbounds = [
             (.inbounds // [])[]
             | select(
@@ -3353,17 +3383,27 @@ uninstall_selected() {
                 and (($remove_direct == false) or (.tag != "direct-in"))
               )
           ]
-        ' "$SERVER_CONF" > "$temp_config"
+        ' "$SERVER_CONF" > "$temp_config"; then
+          rm -f "$temp_config"
+          echo "错误：更新服务端配置失败，现有配置保持不变" >&2
+          exit 1
+        fi
         remaining="$(jq '(.inbounds // []) | length' "$temp_config")"
 
         if (( remaining > 0 )); then
-          run_sing_box check -c "$temp_config"
+          if ! run_sing_box check -c "$temp_config"; then
+            rm -f "$temp_config"
+            echo "错误：卸载后的配置未通过 sing-box 检查，现有配置保持不变" >&2
+            exit 1
+          fi
           install -m 600 "$temp_config" "$SERVER_CONF"
         else
           service_disable
           rm -f "$SERVER_CONF"
         fi
         rm -f "$temp_config"
+      else
+        remaining="$(jq '(.inbounds // []) | length' "$SERVER_CONF")"
       fi
     fi
   else
@@ -3394,7 +3434,12 @@ uninstall_selected() {
   if [[ "$remove_direct" == true ]]; then
     remove_direct_files
   fi
-  rm -f "$COMBINED_INFO"
+
+  if [[ "$UNINSTALL_SCOPE" != "all" ]] && (( remaining > 0 )) && [[ -s "$SERVER_CONF" ]]; then
+    write_info_files
+  else
+    rm -f "$COMBINED_INFO"
+  fi
 
   service_reload
 
@@ -3459,25 +3504,36 @@ inbound_transports() {
   esac
 }
 
+existing_hy2_hop_ports() {
+  local raw="" hop_re='^[0-9;-]+$'
+
+  [[ "$CONFIG_POLICY" == "merge" && -s "$SERVER_CONF" && -f "$PORT_ENV" ]] || return 1
+  (( ! INSTALL_HY2 )) || return 1
+  jq -e '.inbounds[]? | select(.tag == "hy2-in")' "$SERVER_CONF" >/dev/null 2>&1 || return 1
+
+  raw="$(sed -n 's/^HOP_PORTS="\([^"]*\)"$/\1/p' "$PORT_ENV" | awk '!found { print; found = 1 }')"
+  [[ -n "$raw" && "$raw" =~ $hop_re ]] || return 1
+  printf '%s' "$raw"
+}
+
 validate_planned_port_against_existing_config() {
   local transport="$1"
   local port="$2"
   local label="$3"
-  local tag type network existing_port transports
-  local -A existing_tcp=()
-  local -A existing_udp=()
+  local tag type network existing_port transports existing_hops=""
+  local tcp_conflicts="" udp_conflicts=""
 
   [[ "$CONFIG_POLICY" == "merge" && -s "$SERVER_CONF" ]] || return 0
 
   while IFS=$'\x1f' read -r tag type network existing_port; do
-    [[ "$existing_port" =~ ^[0-9]+$ ]] || continue
+    [[ "$existing_port" == "$port" ]] || continue
     is_selected_inbound_tag "$tag" && continue
     transports="$(inbound_transports "$type" "$network")"
     if [[ " $transports " == *" tcp "* ]]; then
-      existing_tcp["$existing_port"]+="${tag:-unnamed} "
+      tcp_conflicts+="${tag:-unnamed} "
     fi
     if [[ " $transports " == *" udp "* ]]; then
-      existing_udp["$existing_port"]+="${tag:-unnamed} "
+      udp_conflicts+="${tag:-unnamed} "
     fi
   done < <(
     jq -r '
@@ -3495,42 +3551,47 @@ validate_planned_port_against_existing_config() {
 
   case "$transport" in
     tcp)
-      if [[ -n "${existing_tcp[$port]:-}" ]]; then
-        echo "错误：$label 端口 $port/TCP 已被现有入站占用：${existing_tcp[$port]}" >&2
+      if [[ -n "$tcp_conflicts" ]]; then
+        echo "错误：$label 端口 $port/TCP 已被现有入站占用：$tcp_conflicts" >&2
         return 1
       fi
       ;;
     udp)
-      if [[ -n "${existing_udp[$port]:-}" ]]; then
-        echo "错误：$label 端口 $port/UDP 已被现有入站占用：${existing_udp[$port]}" >&2
+      if [[ -n "$udp_conflicts" ]]; then
+        echo "错误：$label 端口 $port/UDP 已被现有入站占用：$udp_conflicts" >&2
         return 1
       fi
       ;;
     both)
-      if [[ -n "${existing_tcp[$port]:-}" || -n "${existing_udp[$port]:-}" ]]; then
-        echo "错误：$label 端口 $port 已被现有入站占用：${existing_tcp[$port]:-}${existing_udp[$port]:-}" >&2
+      if [[ -n "$tcp_conflicts" || -n "$udp_conflicts" ]]; then
+        echo "错误：$label 端口 $port 已被现有入站占用：${tcp_conflicts}${udp_conflicts}" >&2
         return 1
       fi
       ;;
   esac
+
+  if [[ "$transport" == "udp" || "$transport" == "both" ]]; then
+    if existing_hops="$(existing_hy2_hop_ports)" && port_in_hop_specs "$port" "$existing_hops"; then
+      echo "错误：$label 端口 $port/UDP 落在现有 Hysteria2 端口跳跃范围内：$existing_hops" >&2
+      return 1
+    fi
+  fi
 }
 
 validate_udp_range_against_existing_config() {
   local raw="$1"
   local label="$2"
-  local spec start end port
-  local -a specs
-  local -A existing_udp=()
   local tag type network listen_port transports
 
   [[ "$CONFIG_POLICY" == "merge" && -s "$SERVER_CONF" ]] || return 0
 
   while IFS=$'\x1f' read -r tag type network listen_port; do
-    [[ "$listen_port" =~ ^[0-9]+$ ]] || continue
+    [[ "$listen_port" =~ ^[1-9][0-9]*$ ]] || continue
     is_selected_inbound_tag "$tag" && continue
     transports="$(inbound_transports "$type" "$network")"
-    if [[ " $transports " == *" udp "* ]]; then
-      existing_udp["$listen_port"]="${tag:-unnamed}"
+    if [[ " $transports " == *" udp "* ]] && port_in_hop_specs "$listen_port" "$raw"; then
+      echo "错误：$label 端口跳跃范围 $raw 包含现有入站 ${tag:-unnamed} 的 UDP 端口 $listen_port" >&2
+      return 1
     fi
   done < <(
     jq -r '
@@ -3540,25 +3601,6 @@ validate_udp_range_against_existing_config() {
       | join("\u001f")
     ' "$SERVER_CONF"
   )
-
-  IFS=';' read -r -a specs <<< "$raw"
-  for spec in "${specs[@]}"; do
-    if [[ "$spec" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-      start="${BASH_REMATCH[1]}"
-      end="${BASH_REMATCH[2]}"
-      for port in "${!existing_udp[@]}"; do
-        if (( port >= start && port <= end )); then
-          echo "错误：$label 端口跳跃范围 $spec 包含现有入站 ${existing_udp[$port]} 的 UDP 端口 $port" >&2
-          return 1
-        fi
-      done
-    else
-      if [[ -n "${existing_udp[$spec]:-}" ]]; then
-        echo "错误：$label 端口 $spec/UDP 已被现有入站 ${existing_udp[$spec]} 占用" >&2
-        return 1
-      fi
-    fi
-  done
 }
 
 validate_planned_ports_against_existing_config() {
@@ -3574,11 +3616,90 @@ validate_planned_ports_against_existing_config() {
   fi
 }
 
+is_port_conflicting_with_selected_protocols() {
+  local transport="$1"
+  local port="$2"
+  local self="$3"
+
+  if [[ "$transport" == "tcp" || "$transport" == "both" ]]; then
+    if (( INSTALL_ANYTLS )) && [[ "$self" != "anytls" ]] && validate_port "$ANYTLS_PORT" && [[ "$port" == "$ANYTLS_PORT" ]]; then
+      return 0
+    fi
+    if (( INSTALL_VLESS )) && [[ "$self" != "vless" ]] && validate_port "$VLESS_PORT" && [[ "$port" == "$VLESS_PORT" ]]; then
+      return 0
+    fi
+    if (( INSTALL_SNELL5 )) && [[ "$self" != "snell5" ]] && validate_port "$SNELL5_PORT" && [[ "$port" == "$SNELL5_PORT" ]]; then
+      return 0
+    fi
+    if (( INSTALL_SNELL6 )) && [[ "$self" != "snell6" ]] && validate_port "$SNELL6_PORT" && [[ "$port" == "$SNELL6_PORT" ]]; then
+      return 0
+    fi
+    if (( INSTALL_DIRECT )) && [[ "$self" != "direct" ]] && validate_port "$DIRECT_PORT" && [[ "$port" == "$DIRECT_PORT" ]]; then
+      return 0
+    fi
+    if (( INSTALL_SS2022 )) && [[ "$self" != "ss2022" ]] && validate_port "$SS2022_PORT" && [[ "$port" == "$SS2022_PORT" ]]; then
+      return 0
+    fi
+  fi
+
+  if [[ "$transport" == "udp" || "$transport" == "both" ]]; then
+    if (( INSTALL_HY2 )) && [[ "$self" != "hy2" ]]; then
+      if validate_port "$HY2_PORT" && [[ "$port" == "$HY2_PORT" ]]; then
+        return 0
+      fi
+      if [[ -n "$NORMALIZED_HOP_PORTS" ]] && port_in_hop_specs "$port" "$NORMALIZED_HOP_PORTS"; then
+        return 0
+      fi
+    fi
+    if (( INSTALL_DIRECT )) && [[ "$self" != "direct" ]] && validate_port "$DIRECT_PORT" && [[ "$port" == "$DIRECT_PORT" ]]; then
+      return 0
+    fi
+    if (( INSTALL_SS2022 )) && [[ "$self" != "ss2022" ]] && validate_port "$SS2022_PORT" && [[ "$port" == "$SS2022_PORT" ]]; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+pick_unique_random_port() {
+  local transport="$1"
+  local self="$2"
+  local label="$3"
+  local attempt candidate
+
+  for (( attempt = 1; attempt <= 200; attempt++ )); do
+    case "$transport" in
+      tcp) candidate="$(pick_random_free_high_tcp_port)" ;;
+      udp) candidate="$(pick_random_free_high_udp_port)" ;;
+      both) candidate="$(pick_random_free_high_direct_port)" ;;
+      *) echo "错误：未知传输类型：$transport" >&2; exit 1 ;;
+    esac
+
+    if is_port_conflicting_with_selected_protocols "$transport" "$candidate" "$self"; then
+      continue
+    fi
+    if ! validate_planned_port_against_existing_config "$transport" "$candidate" "$label" >/dev/null 2>&1; then
+      continue
+    fi
+    echo "$candidate"
+    return 0
+  done
+
+  echo "错误：在 ${HIGH_PORT_MIN}-${HIGH_PORT_MAX} 范围内未找到无冲突的 $label 高端口，请调整 HIGH_PORT_MIN/HIGH_PORT_MAX 或手动指定端口" >&2
+  exit 1
+}
+
 prepare_inputs() {
   ensure_port_tools || exit 1
   REALITY_DOMAIN="$(strip_host "$REALITY_DOMAIN")"
   VLESS_DOMAIN="$(strip_host "$VLESS_DOMAIN")"
   HY2_SNI="$(strip_host "$HY2_SNI")"
+  SNELL5_OBFS_MODE="$(printf '%s' "$SNELL5_OBFS_MODE" | tr '[:upper:]' '[:lower:]')"
+  SNELL6_MODE="$(printf '%s' "$SNELL6_MODE" | tr '[:upper:]' '[:lower:]')"
+  HY2_PORT_HOPPING="$(printf '%s' "$HY2_PORT_HOPPING" | tr '[:upper:]' '[:lower:]')"
+  OBFS="$(printf '%s' "$OBFS" | tr '[:upper:]' '[:lower:]')"
+  SS2022_METHOD="$(printf '%s' "$SS2022_METHOD" | tr '[:upper:]' '[:lower:]')"
 
   if (( INSTALL_ANYTLS )); then
     if ! validate_hostname "$REALITY_DOMAIN"; then
@@ -3586,8 +3707,8 @@ prepare_inputs() {
       exit 1
     fi
 
-    if [[ -z "$ANYTLS_PORT" || "$ANYTLS_PORT" == "auto" || "$ANYTLS_PORT" == "random" ]]; then
-      ANYTLS_PORT="$(pick_random_free_high_tcp_port)"
+    if is_auto_port_spec "$ANYTLS_PORT"; then
+      ANYTLS_PORT="$(pick_unique_random_port tcp anytls "AnyTLS")"
       ANYTLS_PORT_MODE="自动随机"
     elif validate_port "$ANYTLS_PORT"; then
       ANYTLS_PORT_MODE="手动指定"
@@ -3609,11 +3730,8 @@ prepare_inputs() {
       exit 1
     fi
 
-    if [[ -z "$VLESS_PORT" || "$VLESS_PORT" == "auto" || "$VLESS_PORT" == "random" ]]; then
-      VLESS_PORT="$(pick_random_free_high_tcp_port)"
-      while (( INSTALL_ANYTLS )) && [[ "$VLESS_PORT" == "$ANYTLS_PORT" ]]; do
-        VLESS_PORT="$(pick_random_free_high_tcp_port)"
-      done
+    if is_auto_port_spec "$VLESS_PORT"; then
+      VLESS_PORT="$(pick_unique_random_port tcp vless "VLESS")"
       VLESS_PORT_MODE="自动随机"
     elif validate_port "$VLESS_PORT"; then
       VLESS_PORT_MODE="手动指定"
@@ -3635,12 +3753,8 @@ prepare_inputs() {
   fi
 
   if (( INSTALL_SNELL5 )); then
-    if [[ -z "$SNELL5_PORT" || "$SNELL5_PORT" == "auto" || "$SNELL5_PORT" == "random" ]]; then
-      SNELL5_PORT="$(pick_random_free_high_tcp_port)"
-      while { (( INSTALL_ANYTLS )) && [[ "$SNELL5_PORT" == "$ANYTLS_PORT" ]]; } \
-        || { (( INSTALL_VLESS )) && [[ "$SNELL5_PORT" == "$VLESS_PORT" ]]; }; do
-        SNELL5_PORT="$(pick_random_free_high_tcp_port)"
-      done
+    if is_auto_port_spec "$SNELL5_PORT"; then
+      SNELL5_PORT="$(pick_unique_random_port tcp snell5 "Snell v5")"
       SNELL5_PORT_MODE="自动随机"
     elif validate_port "$SNELL5_PORT"; then
       SNELL5_PORT_MODE="手动指定"
@@ -3660,13 +3774,8 @@ prepare_inputs() {
   fi
 
   if (( INSTALL_SNELL6 )); then
-    if [[ -z "$SNELL6_PORT" || "$SNELL6_PORT" == "auto" || "$SNELL6_PORT" == "random" ]]; then
-      SNELL6_PORT="$(pick_random_free_high_tcp_port)"
-      while { (( INSTALL_ANYTLS )) && [[ "$SNELL6_PORT" == "$ANYTLS_PORT" ]]; } \
-        || { (( INSTALL_VLESS )) && [[ "$SNELL6_PORT" == "$VLESS_PORT" ]]; } \
-        || { (( INSTALL_SNELL5 )) && [[ "$SNELL6_PORT" == "$SNELL5_PORT" ]]; }; do
-        SNELL6_PORT="$(pick_random_free_high_tcp_port)"
-      done
+    if is_auto_port_spec "$SNELL6_PORT"; then
+      SNELL6_PORT="$(pick_unique_random_port tcp snell6 "Snell v6")"
       SNELL6_PORT_MODE="自动随机"
     elif validate_port "$SNELL6_PORT"; then
       SNELL6_PORT_MODE="手动指定"
@@ -3703,7 +3812,7 @@ prepare_inputs() {
     if [[ "$HY2_PORT_HOPPING" == "on" ]]; then
       normalize_hop_ports
       build_server_ports_json
-      if [[ -z "$HY2_PORT" || "$HY2_PORT" == "auto" || "$HY2_PORT" == "random" ]]; then
+      if is_auto_port_spec "$HY2_PORT"; then
         HY2_PORT="$FIRST_HOP_PORT"
         HY2_PORT_MODE="跳跃范围首端口"
       elif validate_port "$HY2_PORT"; then
@@ -3712,12 +3821,12 @@ prepare_inputs() {
         echo "错误：无效的 Hysteria2 监听端口：$HY2_PORT"
         exit 1
       fi
-      if ! validate_positive_number "$HOP_INTERVAL" || (( HOP_INTERVAL < 5 )); then
+      if ! validate_positive_number "$HOP_INTERVAL" || (( 10#$HOP_INTERVAL < 5 )); then
         echo "错误：Hysteria2 跳跃间隔必须是大于或等于 5 的整数"
         exit 1
       fi
-    elif [[ -z "$HY2_PORT" || "$HY2_PORT" == "auto" || "$HY2_PORT" == "random" ]]; then
-      HY2_PORT="$(pick_random_free_high_udp_port)"
+    elif is_auto_port_spec "$HY2_PORT"; then
+      HY2_PORT="$(pick_unique_random_port udp hy2 "Hysteria2")"
       HY2_PORT_MODE="自动随机"
     elif validate_port "$HY2_PORT"; then
       HY2_PORT_MODE="手动指定"
@@ -3759,7 +3868,7 @@ prepare_inputs() {
     if [[ "$OBFS" == "gecko" ]]; then
       if ! validate_positive_number "$GECKO_MIN_PACKET_SIZE" \
         || ! validate_positive_number "$GECKO_MAX_PACKET_SIZE" \
-        || (( GECKO_MIN_PACKET_SIZE > GECKO_MAX_PACKET_SIZE )); then
+        || (( 10#$GECKO_MIN_PACKET_SIZE > 10#$GECKO_MAX_PACKET_SIZE )); then
         echo "错误：Gecko 包长必须是正整数，且最小值不能大于最大值"
         exit 1
       fi
@@ -3779,24 +3888,19 @@ prepare_inputs() {
 
   if (( INSTALL_DIRECT )); then
     DIRECT_TARGET_ADDRESS="$(strip_host "$DIRECT_TARGET_ADDRESS")"
-    if [[ -z "$DIRECT_TARGET_ADDRESS" || ! "$DIRECT_TARGET_ADDRESS" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    if [[ -z "$DIRECT_TARGET_ADDRESS" ]] || ! validate_server_host "$DIRECT_TARGET_ADDRESS"; then
       echo "错误：必须通过交互输入或 --direct-address 指定有效的中转目标地址"
       exit 1
     fi
+    DIRECT_TARGET_ADDRESS="${DIRECT_TARGET_ADDRESS#[}"
+    DIRECT_TARGET_ADDRESS="${DIRECT_TARGET_ADDRESS%]}"
     if ! validate_port "$DIRECT_TARGET_PORT"; then
       echo "错误：必须通过交互输入或 --direct-target-port 指定 1-65535 的中转目标端口"
       exit 1
     fi
 
-    if [[ -z "$DIRECT_PORT" || "$DIRECT_PORT" == "auto" || "$DIRECT_PORT" == "random" ]]; then
-      DIRECT_PORT="$(pick_random_free_high_direct_port)"
-      while { (( INSTALL_HY2 )) && port_in_hop_specs "$DIRECT_PORT" "$NORMALIZED_HOP_PORTS"; } \
-        || { (( INSTALL_ANYTLS )) && [[ "$DIRECT_PORT" == "$ANYTLS_PORT" ]]; } \
-        || { (( INSTALL_VLESS )) && [[ "$DIRECT_PORT" == "$VLESS_PORT" ]]; } \
-        || { (( INSTALL_SNELL5 )) && [[ "$DIRECT_PORT" == "$SNELL5_PORT" ]]; } \
-        || { (( INSTALL_SNELL6 )) && [[ "$DIRECT_PORT" == "$SNELL6_PORT" ]]; }; do
-        DIRECT_PORT="$(pick_random_free_high_direct_port)"
-      done
+    if is_auto_port_spec "$DIRECT_PORT"; then
+      DIRECT_PORT="$(pick_unique_random_port both direct "Direct")"
       DIRECT_PORT_MODE="自动随机"
     elif validate_port "$DIRECT_PORT"; then
       DIRECT_PORT_MODE="手动指定"
@@ -3805,7 +3909,7 @@ prepare_inputs() {
       exit 1
     fi
 
-    if { (( INSTALL_HY2 )) && port_in_hop_specs "$DIRECT_PORT" "$NORMALIZED_HOP_PORTS"; } \
+    if { (( INSTALL_HY2 )) && { [[ "$DIRECT_PORT" == "$HY2_PORT" ]] || port_in_hop_specs "$DIRECT_PORT" "$NORMALIZED_HOP_PORTS"; }; } \
       || { (( INSTALL_ANYTLS )) && [[ "$DIRECT_PORT" == "$ANYTLS_PORT" ]]; } \
       || { (( INSTALL_VLESS )) && [[ "$DIRECT_PORT" == "$VLESS_PORT" ]]; } \
       || { (( INSTALL_SNELL5 )) && [[ "$DIRECT_PORT" == "$SNELL5_PORT" ]]; } \
@@ -3835,16 +3939,8 @@ prepare_inputs() {
         ;;
     esac
 
-    if [[ -z "$SS2022_PORT" || "$SS2022_PORT" == "auto" || "$SS2022_PORT" == "random" ]]; then
-      SS2022_PORT="$(pick_random_free_high_direct_port)"
-      while { (( INSTALL_HY2 )) && port_in_hop_specs "$SS2022_PORT" "$NORMALIZED_HOP_PORTS"; } \
-        || { (( INSTALL_ANYTLS )) && [[ "$SS2022_PORT" == "$ANYTLS_PORT" ]]; } \
-        || { (( INSTALL_VLESS )) && [[ "$SS2022_PORT" == "$VLESS_PORT" ]]; } \
-        || { (( INSTALL_SNELL5 )) && [[ "$SS2022_PORT" == "$SNELL5_PORT" ]]; } \
-        || { (( INSTALL_SNELL6 )) && [[ "$SS2022_PORT" == "$SNELL6_PORT" ]]; } \
-        || { (( INSTALL_DIRECT )) && [[ "$SS2022_PORT" == "$DIRECT_PORT" ]]; }; do
-        SS2022_PORT="$(pick_random_free_high_direct_port)"
-      done
+    if is_auto_port_spec "$SS2022_PORT"; then
+      SS2022_PORT="$(pick_unique_random_port both ss2022 "Shadowsocks 2022")"
       SS2022_PORT_MODE="自动随机"
     elif validate_port "$SS2022_PORT"; then
       SS2022_PORT_MODE="手动指定"
@@ -3853,7 +3949,7 @@ prepare_inputs() {
       exit 1
     fi
 
-    if { (( INSTALL_HY2 )) && port_in_hop_specs "$SS2022_PORT" "$NORMALIZED_HOP_PORTS"; } \
+    if { (( INSTALL_HY2 )) && { [[ "$SS2022_PORT" == "$HY2_PORT" ]] || port_in_hop_specs "$SS2022_PORT" "$NORMALIZED_HOP_PORTS"; }; } \
       || { (( INSTALL_ANYTLS )) && [[ "$SS2022_PORT" == "$ANYTLS_PORT" ]]; } \
       || { (( INSTALL_VLESS )) && [[ "$SS2022_PORT" == "$VLESS_PORT" ]]; } \
       || { (( INSTALL_SNELL5 )) && [[ "$SS2022_PORT" == "$SNELL5_PORT" ]]; } \
@@ -3879,7 +3975,7 @@ prepare_inputs() {
 }
 
 fetch_preferred_sing_box_version() {
-  local url payload version
+  local url payload refs version
   local -a sources=(
     "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=100"
     "https://api.github.com/repos/SagerNet/sing-box/tags?per_page=100"
@@ -3887,13 +3983,17 @@ fetch_preferred_sing_box_version() {
   )
 
   if command -v git >/dev/null 2>&1; then
-    version="$(git ls-remote --tags https://github.com/SagerNet/sing-box.git 'v*-alpha.*' \
-      | awk '{ sub(/^refs\/tags\/v/, "", $2); print $2 }' \
-      | awk '/^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$/' \
-      | sort -V | tail -n 1)"
-    if [[ -n "$version" ]]; then
-      printf '%s' "$version"
-      return 0
+    if refs="$(git ls-remote --tags https://github.com/SagerNet/sing-box.git 'v*-alpha.*' 2>/dev/null)"; then
+      version="$(printf '%s\n' "$refs" \
+        | awk '{ sub(/^refs\/tags\/v/, "", $2); print $2 }' \
+        | awk '/^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$/' \
+        | sort -V | tail -n 1)"
+      if [[ -n "$version" ]]; then
+        printf '%s' "$version"
+        return 0
+      fi
+    else
+      echo "警告：git ls-remote 暂时不可用，正在尝试备用版本源……" >&2
     fi
   fi
 
@@ -3963,6 +4063,7 @@ fetch_release_asset_sha256() {
         print substr($0, RSTART + 7, RLENGTH - 7)
         printed = 1
       }
+      found && index($0, "</li>") { found = 0 }
     ')"
   fi
 
@@ -3979,7 +4080,7 @@ fetch_release_asset_sha256() {
     echo "错误：无法获取发布文件的 SHA-256：$asset_name" >&2
     return 1
   fi
-  printf '%s' "${digest,,}"
+  printf '%s' "$digest" | tr '[:upper:]' '[:lower:]'
 }
 
 download_verified_release_asset() {
@@ -4080,7 +4181,7 @@ install_sing_box_alpine() {
     return 1
   fi
 
-  binary_path="$(find "$tmpdir" -type f -name sing-box | head -n 1)"
+  binary_path="$(find "$tmpdir" -type f -name sing-box | awk '!found { print; found = 1 }')"
   if [[ -z "$binary_path" ]] || ! "$binary_path" version >/dev/null 2>&1; then
     echo "错误：下载的 sing-box Alpine 二进制无效" >&2
     rm -rf "$tmpdir"
@@ -4099,8 +4200,8 @@ install_base_dependencies() {
   if [[ "$PLATFORM" == "alpine" ]]; then
     apk add --no-cache bash curl git openssl ca-certificates iproute2 coreutils jq nftables iptables openrc
   else
-    apt update
-    DEBIAN_FRONTEND=noninteractive apt install -y \
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
       -o Dpkg::Options::="--force-confdef" \
       -o Dpkg::Options::="--force-confold" \
       curl git openssl ca-certificates iproute2 coreutils jq nftables iptables procps
@@ -4600,7 +4701,7 @@ write_server_config() {
 }
 
 detect_server_ip() {
-  local candidate answer
+  local candidate url answer
 
   if [[ -n "$SERVER_HOST" ]]; then
     if ! validate_server_host "$SERVER_HOST"; then
@@ -4610,14 +4711,28 @@ detect_server_ip() {
     SERVER_IP="${SERVER_HOST#[}"
     SERVER_IP="${SERVER_IP%]}"
   else
-    for candidate in \
-      "$(curl -4 -fsS --connect-timeout 5 --max-time 8 https://api.ipify.org 2>/dev/null || true)" \
-      "$(curl -6 -fsS --connect-timeout 5 --max-time 8 https://api.ipify.org 2>/dev/null || true)"; do
-      if [[ -n "$candidate" ]] && validate_server_host "$candidate"; then
+    for url in \
+      "https://api.ipify.org" \
+      "https://icanhazip.com" \
+      "https://ifconfig.me/ip"; do
+      candidate="$(curl -4 -fsS --connect-timeout 5 --max-time 8 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ -n "$candidate" ]] && validate_ipv4 "$candidate"; then
         SERVER_IP="$candidate"
         break
       fi
     done
+    if [[ -z "$SERVER_IP" ]]; then
+      for url in \
+        "https://api64.ipify.org" \
+        "https://icanhazip.com" \
+        "https://ifconfig.me/ip"; do
+        candidate="$(curl -6 -fsS --connect-timeout 5 --max-time 8 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ -n "$candidate" ]] && validate_ipv6 "$candidate"; then
+          SERVER_IP="$candidate"
+          break
+        fi
+      done
+    fi
   fi
 
   if [[ -z "$SERVER_IP" ]]; then
@@ -4641,6 +4756,16 @@ detect_server_ip() {
 }
 
 run_install_after_config_steps() {
+  if [[ "$CONFIG_POLICY" == "new" ]]; then
+    (( ! INSTALL_ANYTLS )) && remove_anytls_files
+    (( ! INSTALL_VLESS )) && remove_vless_files
+    (( ! INSTALL_HY2 )) && remove_hy2_files
+    (( ! INSTALL_SNELL5 )) && remove_snell_files 5
+    (( ! INSTALL_SNELL6 )) && remove_snell_files 6
+    (( ! INSTALL_SS2022 )) && remove_ss2022_files
+    (( ! INSTALL_DIRECT )) && remove_direct_files
+  fi
+
   if (( INSTALL_HY2 )); then
     if [[ "$HY2_PORT_HOPPING" == "on" ]]; then
       write_port_hopping_helper || return 1
@@ -4863,14 +4988,17 @@ JSON
 
   if (( INSTALL_SNELL5 )); then
     SNELL5_SURGE_LINE="SnellV5=snell,${SERVER_URL_HOST},${SNELL5_PORT},psk=\"${SNELL5_PSK}\",version=5,tfo=true,reuse=true"
+    if [[ "$SNELL5_OBFS_MODE" == "http" ]]; then
+      SNELL5_SURGE_LINE="${SNELL5_SURGE_LINE},obfs=http"
+    fi
   elif [[ -f "$SNELL5_INFO" ]]; then
-    SNELL5_SURGE_LINE="$(sed -n '/^SnellV5=snell,/p' "$SNELL5_INFO" | head -n 1)"
+    SNELL5_SURGE_LINE="$(awk '!found && /^SnellV5=snell,/ { print; found = 1 }' "$SNELL5_INFO")"
   fi
 
   if (( INSTALL_SNELL6 )); then
     SNELL6_SURGE_LINE="SnellV6=snell,${SERVER_URL_HOST},${SNELL6_PORT},psk=\"${SNELL6_PSK}\",version=6,mode=${SNELL6_MODE},tfo=true,reuse=true"
   elif [[ -f "$SNELL6_INFO" ]]; then
-    SNELL6_SURGE_LINE="$(sed -n '/^SnellV6=snell,/p' "$SNELL6_INFO" | head -n 1)"
+    SNELL6_SURGE_LINE="$(awk '!found && /^SnellV6=snell,/ { print; found = 1 }' "$SNELL6_INFO")"
   fi
 
   if [[ -n "$SNELL5_SURGE_LINE" ]]; then
@@ -5012,7 +5140,7 @@ $ANYTLS_SHARE_URL
 TXT
     cat "$ANYTLS_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
-  elif [[ -f "$ANYTLS_INFO" ]]; then
+  elif (( has_anytls )) && [[ -f "$ANYTLS_INFO" ]]; then
     cat "$ANYTLS_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
   fi
@@ -5047,7 +5175,7 @@ $VLESS_SHARE_URL
 TXT
     cat "$VLESS_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
-  elif [[ -f "$VLESS_INFO" ]]; then
+  elif (( has_vless )) && [[ -f "$VLESS_INFO" ]]; then
     cat "$VLESS_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
   fi
@@ -5124,7 +5252,7 @@ TXT
     fi
     cat "$HY2_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
-  elif [[ -f "$HY2_INFO" ]]; then
+  elif (( has_hy2 )) && [[ -f "$HY2_INFO" ]]; then
     cat "$HY2_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
   fi
@@ -5155,7 +5283,7 @@ $SNELL5_SHARE_URL
 TXT
     cat "$SNELL5_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
-  elif [[ -f "$SNELL5_INFO" ]]; then
+  elif (( has_snell5 )) && [[ -f "$SNELL5_INFO" ]]; then
     cat "$SNELL5_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
   fi
@@ -5184,7 +5312,7 @@ $SNELL6_SHARE_URL
 TXT
     cat "$SNELL6_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
-  elif [[ -f "$SNELL6_INFO" ]]; then
+  elif (( has_snell6 )) && [[ -f "$SNELL6_INFO" ]]; then
     cat "$SNELL6_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
   fi
@@ -5218,12 +5346,14 @@ $SS2022_SHARE_URL
 TXT
     cat "$SS2022_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
-  elif [[ -f "$SS2022_INFO" ]]; then
+  elif (( has_ss2022 )) && [[ -f "$SS2022_INFO" ]]; then
     cat "$SS2022_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
   fi
 
   if (( INSTALL_DIRECT )); then
+    local direct_target_display
+    direct_target_display="$(url_host "$DIRECT_TARGET_ADDRESS"):${DIRECT_TARGET_PORT}"
     cat > "$DIRECT_INFO" << TXT
 Direct 固定目标中转安装完成
 
@@ -5231,10 +5361,10 @@ Direct 固定目标中转安装完成
   配置文件：$SERVER_CONF
   TCP/UDP 监听端口：$DIRECT_PORT
   端口模式：$DIRECT_PORT_MODE
-  中转目标：${DIRECT_TARGET_ADDRESS}:${DIRECT_TARGET_PORT}
+  中转目标：$direct_target_display
 
 使用方式：
-  将流量发送到 ${SERVER_IP}:${DIRECT_PORT}，sing-box 会转发到 ${DIRECT_TARGET_ADDRESS}:${DIRECT_TARGET_PORT}。
+  将流量发送到 ${SERVER_URL_HOST}:${DIRECT_PORT}，sing-box 会转发到 ${direct_target_display}。
   请按实际用途在服务器防火墙和 NAT 映射中放行 TCP/UDP 端口 $DIRECT_PORT。
 
 安全提示：
@@ -5242,7 +5372,7 @@ Direct 固定目标中转安装完成
 TXT
     cat "$DIRECT_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
-  elif [[ -f "$DIRECT_INFO" ]]; then
+  elif (( has_direct )) && [[ -f "$DIRECT_INFO" ]]; then
     cat "$DIRECT_INFO" >> "$COMBINED_INFO"
     printf '\n' >> "$COMBINED_INFO"
   fi
@@ -5259,11 +5389,11 @@ TXT
 常用命令：
   rc-service sing-box status
   rc-service sing-box restart
-  tail -f /var/log/messages
+  tail -f /var/log/sing-box/sing-box.log
 TXT
   fi
 
-  if (( INSTALL_HY2 )); then
+  if (( has_hy2 )) && { [[ "$HY2_PORT_HOPPING" == "on" ]] || [[ -x "$PORT_HELPER" && -f "$PORT_ENV" ]]; }; then
     cat >> "$COMBINED_INFO" << TXT
   $PORT_HELPER clean
   $PORT_HELPER apply
@@ -5277,6 +5407,9 @@ print_summary() {
   cat "$COMBINED_INFO"
 
   if (( INSTALL_ANYTLS )); then
+    echo
+    echo "AnyTLS + REALITY 分享链接："
+    cat "$ANYTLS_URL_FILE"
     echo
     echo "AnyTLS + REALITY 客户端出站配置："
     cat "$ANYTLS_CLIENT_OUT"
@@ -5378,10 +5511,11 @@ main() {
   fi
 
   install_base_dependencies
+  ensure_port_tools || exit 1
   validate_existing_server_config
   choose_install_ports
   prepare_inputs
-  if [[ -t 0 ]] && (( ! WARP_RULES_EXPLICIT && ! WARP_RESET )); then
+  if [[ -t 0 ]] && (( ! ASSUME_YES && ! WARP_RULES_EXPLICIT && ! WARP_RESET )); then
     warp_prompt_rules
   fi
 
@@ -5434,9 +5568,13 @@ main() {
   fi
   echo
 
-  if [[ "$CONFIG_POLICY" == "new" && -s "$SERVER_CONF" ]] \
+  if [[ -s "$SERVER_CONF" ]] \
     && (( ! WARP_RULES_EXPLICIT && ! WARP_RESET )); then
-    backup_existing_files "before-new-config"
+    if [[ "$CONFIG_POLICY" == "new" ]]; then
+      backup_existing_files "before-new-config"
+    elif [[ "$CONFIG_POLICY" == "merge" ]]; then
+      backup_existing_files "before-merge"
+    fi
   fi
 
   install_sing_box
@@ -5459,6 +5597,7 @@ main() {
   fi
 
   if (( INSTALL_HY2 )); then
+    begin_install_transaction
     prepare_certificate
     generate_hy2_secrets
   fi
@@ -5470,6 +5609,6 @@ main() {
   print_summary
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
   main "$@"
 fi

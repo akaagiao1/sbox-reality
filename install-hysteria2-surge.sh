@@ -3,23 +3,34 @@ set -euo pipefail
 
 run_local_main() {
   local source_path script_dir
-  source_path="${BASH_SOURCE[0]}"
-  [[ -f "$source_path" ]] || return 1
-  script_dir="$(cd "$(dirname "$source_path")" && pwd -P)"
+  [[ -z "${SBOX_REALITY_INSTALL_REF:-}" && -z "${SBOX_REALITY_INSTALL_SHA256:-}" ]] || return 1
+  source_path="${BASH_SOURCE[0]:-}"
+  [[ -n "$source_path" && -f "$source_path" ]] || return 1
+  script_dir="$(cd -- "$(dirname -- "$source_path")" && pwd -P)"
   [[ -f "$script_dir/install.sh" ]] || return 1
   exec bash "$script_dir/install.sh" --mode hy2 "$@"
 }
 
 run_local_main "$@" || true
 
-temporary_script="$(mktemp)"
-trap 'rm -f "$temporary_script"' EXIT
 install_ref="${SBOX_REALITY_INSTALL_REF:-main}"
 expected_sha256="${SBOX_REALITY_INSTALL_SHA256:-}"
-[[ "$install_ref" =~ ^[A-Za-z0-9._/-]+$ ]] || {
+if [[ ! "$install_ref" =~ ^[A-Za-z0-9._/-]+$ ]] \
+  || [[ "$install_ref" == *".."* || "$install_ref" == /* || "$install_ref" == */ ]]; then
   echo "错误：SBOX_REALITY_INSTALL_REF 格式无效" >&2
   exit 1
+fi
+if [[ -n "$expected_sha256" && ! "$expected_sha256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+  echo "错误：SBOX_REALITY_INSTALL_SHA256 必须是 64 位十六进制 SHA-256" >&2
+  exit 1
+fi
+command -v curl >/dev/null 2>&1 || {
+  echo "错误：需要 curl" >&2
+  exit 1
 }
+
+temporary_script="$(mktemp)"
+trap 'rm -f -- "$temporary_script"' EXIT
 curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors \
   --connect-timeout 10 --max-time 60 \
   -o "$temporary_script" \

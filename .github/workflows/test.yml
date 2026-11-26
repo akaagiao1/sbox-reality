@@ -24,11 +24,12 @@ jobs:
       - name: Static checks
         run: |
           bash -n install.sh
+          bash -n auto-reality.sh
           bash -n reality.sh
           bash -n install-anytls-reality.sh
           bash -n install-hysteria2-surge.sh
           bash -n tests/test-warp-routing.sh
-          shellcheck -S warning install.sh reality.sh install-anytls-reality.sh install-hysteria2-surge.sh tests/test-warp-routing.sh
+          shellcheck -S warning install.sh auto-reality.sh reality.sh install-anytls-reality.sh install-hysteria2-surge.sh tests/test-warp-routing.sh
 
       - name: Resolve latest sing-box Alpha
         id: alpha

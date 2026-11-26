@@ -40,14 +40,25 @@ assert_succeeds() {
   PASS_COUNT=$(( PASS_COUNT + 1 ))
 }
 
+file_mode() {
+  local file="$1"
+  if stat -c '%a' "$file" >/dev/null 2>&1; then
+    stat -c '%a' "$file"
+  else
+    stat -f '%Lp' "$file"
+  fi
+}
+
 assert_mode_600() {
   local file="$1"
   local message="$2"
+  local actual_mode
 
   [[ -s "$file" ]] || fail "$message (file is empty or missing)"
   if [[ "$OSTYPE" != cygwin* ]]; then
-    [[ "$(stat -c '%a' "$file")" == "600" ]] \
-      || fail "$message (actual mode: $(stat -c '%a' "$file"))"
+    actual_mode="$(file_mode "$file")"
+    [[ "$actual_mode" == "600" ]] \
+      || fail "$message (actual mode: $actual_mode)"
   fi
   PASS_COUNT=$(( PASS_COUNT + 1 ))
 }
@@ -966,6 +977,176 @@ test_hardening() {
       [[ "$(cat "$output/client.json")" == "old-client" ]]
       [[ ! -e "$output/new.json" ]]
     ' _ "$INSTALL_SCRIPT" "$tx_config" "$tx_output"
+
+  assert_fails "leading-zero ports should be rejected" \
+    bash -c 'script=$1; set --; source "$script"; validate_port 08443' _ "$INSTALL_SCRIPT"
+  assert_fails "leading-zero positive numbers should be rejected" \
+    bash -c 'script=$1; set --; source "$script"; validate_positive_number 010' _ "$INSTALL_SCRIPT"
+  assert_succeeds "IPv6 validation should accept valid compressed addresses including 7 groups" \
+    bash -c '
+      script=$1; set --; source "$script"
+      validate_ipv6 "2001:db8:1:2:3:4::1"
+      validate_ipv6 "::1"
+      validate_ipv6 "::"
+      validate_ipv6 "2001:db8:85a3:0:0:8a2e:370:7334"
+    ' _ "$INSTALL_SCRIPT"
+  assert_fails "IPv6 validation should reject leading single colon" \
+    bash -c 'script=$1; set --; source "$script"; validate_ipv6 ":1::2"' _ "$INSTALL_SCRIPT"
+  assert_fails "IPv6 validation should reject trailing single colon" \
+    bash -c 'script=$1; set --; source "$script"; validate_ipv6 "1::2:"' _ "$INSTALL_SCRIPT"
+  assert_fails "IPv6 validation should reject 8 non-empty groups with compression" \
+    bash -c 'script=$1; set --; source "$script"; validate_ipv6 "1:2:3:4:5:6:7::8"' _ "$INSTALL_SCRIPT"
+
+  assert_succeeds "single-port hop range start==end should normalize to a single port" \
+    bash -c '
+      script=$1; set --; source "$script"
+      HOP_PORTS="20000-20000"
+      normalize_hop_ports
+      [[ "$NORMALIZED_HOP_PORTS" == "20000" && "$FIRST_HOP_PORT" == "20000" ]]
+    ' _ "$INSTALL_SCRIPT"
+
+  assert_succeeds "repeated --mode flags should append and shared -p should not clobber explicit port" \
+    bash -c '
+      script=$1
+      set -- --mode anytls --mode vless -p 8443 --vless-port 9443
+      source "$script"
+      normalize_mode
+      apply_shared_port
+      (( INSTALL_ANYTLS == 1 && INSTALL_VLESS == 1 ))
+      [[ "$ANYTLS_PORT" == "8443" && "$VLESS_PORT" == "9443" ]]
+    ' _ "$INSTALL_SCRIPT"
+
+  local hop_env="$TEST_TMP/hy2-hop.env"
+  local hop_config="$TEST_TMP/hy2-hop-config.json"
+  printf 'HOP_PORTS="20000-50000"\nLISTEN_PORT="20000"\n' > "$hop_env"
+  jq -n '{
+    inbounds: [
+      {type:"hysteria2", tag:"hy2-in", listen:"::", listen_port:20000}
+    ],
+    outbounds: [{type:"direct"}]
+  }' > "$hop_config"
+  assert_fails "new SS2022 UDP port inside existing HY2 hop range should be rejected" \
+    env SERVER_CONF_OVERRIDE="$hop_config" PORT_ENV_OVERRIDE="$hop_env" bash -c '
+      script=$1; set --; source "$script"
+      CONFIG_POLICY=merge
+      INSTALL_SS2022=1
+      validate_planned_port_against_existing_config both 35000 "Shadowsocks 2022"
+    ' _ "$INSTALL_SCRIPT"
+  assert_succeeds "new SS2022 port outside existing HY2 hop range should be allowed" \
+    env SERVER_CONF_OVERRIDE="$hop_config" PORT_ENV_OVERRIDE="$hop_env" bash -c '
+      script=$1; set --; source "$script"
+      CONFIG_POLICY=merge
+      INSTALL_SS2022=1
+      validate_planned_port_against_existing_config both 55000 "Shadowsocks 2022"
+    ' _ "$INSTALL_SCRIPT"
+
+  assert_fails "manual HY2 port outside hop range should still conflict with SS2022 on same port" \
+    bash -c '
+      script=$1
+      set -- --mode hy2,ss2022 --hy2-port 8443 --ports 20000-50000 --ss2022-port 8443 --server-host 1.2.3.4
+      source "$script"
+      normalize_mode
+      ensure_port_tools() { return 0; }
+      is_tcp_port_in_use_by_other() { return 1; }
+      is_udp_port_in_use_by_other() { return 1; }
+      prepare_inputs
+    ' _ "$INSTALL_SCRIPT"
+
+  assert_fails "exhausted random port range should fail cleanly instead of looping forever" \
+    bash -c '
+      script=$1
+      set -- --mode anytls,vless --server-host 1.2.3.4
+      source "$script"
+      HIGH_PORT_MIN=25000
+      HIGH_PORT_MAX=25000
+      normalize_mode
+      ensure_port_tools() { return 0; }
+      is_tcp_port_in_use() { return 1; }
+      is_tcp_port_in_use_by_other() { return 1; }
+      prepare_inputs
+    ' _ "$INSTALL_SCRIPT"
+
+  assert_succeeds "version fetch should fall back to HTTP sources when git ls-remote fails" \
+    bash -c '
+      script=$1; set --; source "$script"
+      git() { return 1; }
+      curl() { printf "[{\"tag_name\":\"v1.15.0-alpha.2\",\"draft\":false}]\n"; }
+      [[ "$(fetch_preferred_sing_box_version)" == "1.15.0-alpha.2" ]]
+    ' _ "$INSTALL_SCRIPT"
+
+  assert_succeeds "server IP detection should avoid IPv6 when IPv4 succeeds and use api64 for IPv6" \
+    bash -c '
+      script=$1; call_log=$2; set --; source "$script"
+      curl() {
+        printf "%s\n" "$*" >> "$call_log"
+        if [[ "$*" == *"-4 "* ]]; then
+          printf "203.0.113.10\n"
+          return 0
+        fi
+        return 1
+      }
+      detect_server_ip
+      [[ "$SERVER_IP" == "203.0.113.10" ]]
+      [[ "$(wc -l < "$call_log" | tr -d " ")" == "1" ]]
+      : > "$call_log"
+      SERVER_IP=""
+      SERVER_URL_HOST=""
+      curl() {
+        printf "%s\n" "$*" >> "$call_log"
+        if [[ "$*" == *"-6 "*"api64.ipify.org"* ]]; then
+          printf "2001:db8::9\n"
+          return 0
+        fi
+        return 1
+      }
+      detect_server_ip
+      [[ "$SERVER_IP" == "2001:db8::9" && "$SERVER_URL_HOST" == "[2001:db8::9]" ]]
+    ' _ "$INSTALL_SCRIPT" "$TEST_TMP/ip-detect.log"
+
+  assert_succeeds "piping install.sh to bash --help should not fail on BASH_SOURCE" \
+    bash -c 'bash -s -- --help < "$1" | grep -Fq "安装模式"' _ "$INSTALL_SCRIPT"
+
+  local info_dir="$TEST_TMP/stale-info"
+  mkdir -p "$info_dir/out"
+  jq -n '{inbounds:[{type:"vless",tag:"vless-in",listen:"::",listen_port:25001}],outbounds:[{type:"direct"}]}' \
+    > "$info_dir/config.json"
+  printf 'STALE-ANYTLS-INFO\n' > "$info_dir/out/anytls-info.txt"
+  printf 'ACTIVE-VLESS-INFO\n' > "$info_dir/out/vless-info.txt"
+  assert_succeeds "write_info_files should omit stale info files for absent protocols" \
+    env SERVER_CONF_OVERRIDE="$info_dir/config.json" OUTPUT_DIR_OVERRIDE="$info_dir/out" bash -c '
+      script=$1; set --; source "$script"
+      SERVICE_MANAGER=openrc
+      write_info_files
+      grep -Fq "ACTIVE-VLESS-INFO" "$COMBINED_INFO"
+      ! grep -Fq "STALE-ANYTLS-INFO" "$COMBINED_INFO"
+      grep -Fq "/var/log/sing-box/sing-box.log" "$COMBINED_INFO"
+    ' _ "$INSTALL_SCRIPT"
+
+  local corrupt_uninstall="$TEST_TMP/corrupt-uninstall"
+  mkdir -p "$corrupt_uninstall/backups/keep-20260101-000000-1"
+  printf '{invalid json\n' > "$corrupt_uninstall/config.json"
+  printf '{"outbounds":[{"type":"direct"}]}\n' > "$corrupt_uninstall/backups/keep-20260101-000000-1/config.json"
+  : > "$corrupt_uninstall/backups/keep-20260101-000000-1/.sbox-reality-backup"
+  assert_fails "partial uninstall on corrupt JSON should fail before pruning valid backups" \
+    env SERVER_CONF_OVERRIDE="$corrupt_uninstall/config.json" \
+      BACKUP_ROOT_OVERRIDE="$corrupt_uninstall/backups" \
+      OUTPUT_DIR_OVERRIDE="$corrupt_uninstall/out" bash -c '
+        script=$1; set --; source "$script"
+        UNINSTALL_SCOPE=anytls
+        ASSUME_YES=1
+        uninstall_selected
+      ' _ "$INSTALL_SCRIPT"
+  assert_succeeds "previous valid backup must remain intact after corrupt partial uninstall failure" \
+    test -f "$corrupt_uninstall/backups/keep-20260101-000000-1/config.json"
+
+  assert_succeeds "auto-reality.sh should print usage with --help" \
+    bash "$ROOT_DIR/auto-reality.sh" --mode anytls --help
+  assert_fails "auto-reality.sh should reject non-Reality protocols in --mode" \
+    bash "$ROOT_DIR/auto-reality.sh" --mode ss2022
+  assert_fails "wrapper scripts should reject path traversal in SBOX_REALITY_INSTALL_REF" \
+    env SBOX_REALITY_INSTALL_REF="../../other/repo/main" bash "$ROOT_DIR/reality.sh" --help
+  assert_fails "wrapper scripts should reject malformed SBOX_REALITY_INSTALL_SHA256" \
+    env SBOX_REALITY_INSTALL_SHA256="not-a-sha256" bash "$ROOT_DIR/reality.sh" --help
 }
 
 test_protocol_schema() {
@@ -991,6 +1172,7 @@ test_protocol_schema() {
     HY2_CLIENT_OUT="$OUTPUT_DIR/hy2.json"
     SNELL5_CLIENT_OUT="$OUTPUT_DIR/snell5.json"
     SNELL6_CLIENT_OUT="$OUTPUT_DIR/snell6.json"
+    SS2022_CLIENT_OUT="$OUTPUT_DIR/ss2022.json"
     ANYTLS_URL_FILE="$OUTPUT_DIR/anytls-url.txt"
     ANYTLS_SURGE_CONF="$OUTPUT_DIR/anytls-surge.conf"
     VLESS_URL_FILE="$OUTPUT_DIR/vless-url.txt"
@@ -1002,16 +1184,24 @@ test_protocol_schema() {
     SNELL6_URL_FILE="$OUTPUT_DIR/snell6-url.txt"
     SNELL6_SURGE_CONF="$OUTPUT_DIR/snell6-surge.conf"
     SNELL_SURGE_CONF="$OUTPUT_DIR/snell-surge.conf"
+    SS2022_URL_FILE="$OUTPUT_DIR/ss2022-url.txt"
+    SS2022_SURGE_CONF="$OUTPUT_DIR/ss2022-surge.conf"
     INSTALL_ANYTLS=1
     INSTALL_VLESS=1
     INSTALL_HY2=1
     INSTALL_SNELL5=1
     INSTALL_SNELL6=1
+    INSTALL_SS2022=1
+    INSTALL_DIRECT=1
     ANYTLS_PORT=21001
     VLESS_PORT=21002
     HY2_PORT=21003
     SNELL5_PORT=21004
     SNELL6_PORT=21005
+    SS2022_PORT=21006
+    DIRECT_PORT=21007
+    DIRECT_TARGET_ADDRESS=2001:db8::1
+    DIRECT_TARGET_PORT=443
     REALITY_DOMAIN=www.apple.com
     VLESS_DOMAIN=www.apple.com
     ANYTLS_PRIVATE_KEY=aLGSmo_RQnjngdPeQve8roGrhNM5bbDmJOrMFgT4Hk8
@@ -1036,6 +1226,8 @@ test_protocol_schema() {
     SNELL6_PSK=snell6-test-password
     SNELL5_OBFS_MODE=http
     SNELL6_MODE=default
+    SS2022_METHOD=2022-blake3-aes-128-gcm
+    SS2022_PASSWORD="AAAAAAAAAAAAAAAAAAAAAA=="
     CERT_PATH="$directory/cert.pem"
     KEY_PATH="$directory/key.pem"
     SERVER_IP=127.0.0.1
@@ -1046,6 +1238,7 @@ test_protocol_schema() {
     write_vless_client
     write_hy2_clients
     write_snell_clients
+    write_ss2022_client
   ' _ "$INSTALL_SCRIPT" "$schema_dir"
 
   assert_succeeds "all generated server and client configs should pass the current Alpha schema" \
@@ -1061,7 +1254,15 @@ test_protocol_schema() {
       "$schema_dir/output/vless.json" \
       "$schema_dir/output/hy2.json" \
       "$schema_dir/output/snell5.json" \
-      "$schema_dir/output/snell6.json"
+      "$schema_dir/output/snell6.json" \
+      "$schema_dir/output/ss2022.json"
+
+  assert_eq 'ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@127.0.0.1:21006#SS2022' \
+    "$(cat "$schema_dir/output/ss2022-url.txt")" \
+    "SS2022 share URL should use SIP022 percent-encoded plaintext userinfo"
+
+  assert_succeeds "Snell v5 Surge config should include obfs=http when HTTP obfs is enabled" \
+    grep -Fq ',obfs=http' "$schema_dir/output/snell5-surge.conf"
 }
 
 test_directory_loading() {
@@ -1087,7 +1288,7 @@ test_directory_loading() {
       warp_migrate_legacy_credentials
       [[ ! -e "$legacy" ]]
       [[ "$(sha256sum "$WARP_CREDENTIALS_FILE" | cut -d " " -f 1)" == "$digest" ]]
-      [[ "$OSTYPE" == cygwin* || "$(stat -c %a "$WARP_CREDENTIALS_FILE")" == 600 ]]
+      [[ "$OSTYPE" == cygwin* || "$(stat -c %a "$WARP_CREDENTIALS_FILE" 2>/dev/null || stat -f %Lp "$WARP_CREDENTIALS_FILE")" == 600 ]]
       warp_migrate_legacy_credentials
     ' _ "$INSTALL_SCRIPT"
   if [[ -n "$SING_BOX_TEST_BIN" && -x "$SING_BOX_TEST_BIN" ]]; then
